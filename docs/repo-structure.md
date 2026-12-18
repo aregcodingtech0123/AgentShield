@@ -21,13 +21,15 @@ agentshield/
 ├── packages/                   # Python workspace
 │   ├── core/                   # event and decision models, canonical JSON, hashing, redaction types
 │   ├── policy/                 # bundle loader, linter, normalizers, engine. Pure: no I/O
+│   │   └── tests/fixtures/     # path canonicalization and URL host normalization fixtures
 │   ├── detectors/              # secret and injection detectors behind one interface
-│   ├── audit/                  # event store, hash chains, checkpoints, verification
-│   ├── gateway/                # data plane: MCP proxy, connectors, enforcement
-│   ├── control/                # control plane API: events, stream, bundles, approvals, replay
+│   ├── audit/                  # event store, group-commit writer, hash chains, checkpoints, key custody, startup recovery, verification
+│   ├── gateway/                # data plane: MCP proxy, connectors, agent authentication and session binding, enforcement
+│   ├── control/                # control plane API: events, stream, bundles, credentials, admin login, approvals, replay
+│   ├── bridge/                 # stdio-to-HTTP bridge that runs inside an upstream's own service. No internal imports
 │   ├── replay/                 # verification and what-if replay over recorded events
-│   ├── executors/              # Phase 3: filesystem and shell executors, upstream wrapper
-│   └── cli/                    # `agentshield` command
+│   ├── executors/              # Phase 3: filesystem and shell executors, hardened upstream wrapper
+│   └── cli/                    # `agentshield` command: policy, audit, agent token, admin, keys, doctor
 │
 ├── web/
 │   └── dashboard/              # React and TypeScript
@@ -51,7 +53,7 @@ agentshield/
 │   └── harness/                # scripted MCP client, fake upstream server, fixtures
 │
 ├── deploy/
-│   ├── compose/                # local development stack
+│   ├── compose/                # local stack: gateway, control, one service per stdio upstream, separate agent, upstream, admin and data networks
 │   └── reference/              # hardened deployment with network isolation (Phase 3)
 │
 ├── tools/                      # schema generation, corpus scoreboard, release scripts
@@ -71,20 +73,24 @@ core  <-  policy  <-  detectors
   +--  audit
             gateway  -> core, policy, detectors, audit
             control  -> core, policy, audit, replay
-            cli      -> everything
+            bridge   -> nothing internal
+            cli      -> everything except bridge
 ```
 
 | Rule | Reason |
 |---|---|
 | `policy` imports no network, database, filesystem, clock or random modules | The engine must be a pure function, or replay is unsound |
+| `policy` does not import Python's `re`. Regular expressions go through the RE2 binding | A backtracking engine makes matching unbounded, see [policy-language.md](policy-language.md) |
 | `gateway` and `control` never import each other | They are separate processes with different trust levels |
+| `bridge` imports no other package, and no package imports `bridge` | It runs in an upstream's service, outside the TCB, and must not carry gateway code or secrets |
+| The HMAC and signing keys are handed only to the gateway process. `control` and `cli` use public keys only | Key custody is a deployment property, and the import graph keeps signing code out of the processes that must not hold keys |
 | `core` depends on nothing internal | It defines the shared schema |
 | `web/dashboard` consumes only generated types from `schemas/` | The UI cannot drift from the event model |
-| Only `audit` writes events | One place implements record-before-forward and chaining |
+| Only `audit` writes events | One place implements record-before-forward, group commit, chaining and startup recovery |
 
 `schemas/` is generated from the models in `core` and `policy`. CI fails if the committed files differ from freshly generated ones.
 
-Changes to `packages/policy`, `packages/core`, `policies/profiles` and `corpus` require review from a security code owner.
+Changes to `packages/policy`, `packages/core`, `packages/audit`, `packages/bridge`, `deploy/compose`, `policies/profiles` and `corpus` require review from a security code owner.
 
 ## Testing strategy
 
@@ -95,16 +101,19 @@ Changes to `packages/policy`, `packages/core`, `policies/profiles` and `corpus` 
 | Unit | Each normalizer, matcher and model in isolation | beside code | every commit |
 | Property-based | Invariants hold for generated inputs | `packages/policy`, `packages/core` | every commit |
 | Policy tests | Shipped policy packs behave as documented | `policies/**/tests` | every commit |
+| Normalizer fixtures | Path canonicalization and URL host normalization tables, including the `..` counts and every IPv4 spelling | `packages/policy/tests/fixtures` | every commit |
 | Corpus level 1 | Engine decisions on attack and benign cases | `corpus/` | every commit |
 | Integration | Gateway with real stores and fake upstreams | `tests/integration` | every pull request |
+| Isolation | A hostile stdio upstream cannot reach the gateway's environment, keys, PostgreSQL or Redis, in both isolation modes | `tests/integration` | every pull request |
+| Identity and admin access | Token hashing and show-once, revocation, session binding, loopback bind, Host and Origin checks | `tests/integration` | every pull request |
 | Corpus level 2 | Same cases through the running gateway | `corpus/` | every pull request |
 | Conformance | The proxy is transparent to MCP clients and servers | `tests/conformance` | every pull request, and on a schedule against latest upstream releases |
 | Replay invariant | Recorded sessions replay to identical decisions | `tests/e2e` | every pull request |
-| Chaos | Failures deny instead of allow | `tests/chaos` | every pull request |
+| Chaos | Failures deny instead of allow, and a crash leaves no call without a terminal event after restart | `tests/chaos` | every pull request |
 | Differential | Command analysis matches real bash | `tests/differential` | every pull request touching the normalizer, and nightly |
 | Fuzzing | Parsers and protocol handling do not crash or hang | per package | nightly |
 | Corpus level 3 | Effects are contained, checked with canaries | `corpus/` | nightly (Phase 3) |
-| Performance | Latency stays within the target | `tests/perf` | nightly, with a regression threshold |
+| Performance | Latency stays within the target, with durable group-committed writes (`fsync = on`, `synchronous_commit = on`), also run on Docker Desktop for the Phase 0 measurement | `tests/perf` | nightly, with a regression threshold |
 | Dashboard | Components, and safe rendering of hostile strings | `web/dashboard` | every pull request |
 
 ### Invariants tested by property
@@ -121,10 +130,22 @@ These are the properties the design relies on. Each has a property-based test.
 8. **Canonical JSON round-trips**, and the hash of an event is stable across serialization.
 9. **Chain integrity.** Any single modification, deletion, insertion or swap in a stream fails verification.
 10. **Redaction completeness.** A planted secret never appears in the stored event, the application log, or the API response.
+11. **A limit never grants.** Adding limits to a bundle never makes any decision more permissive, and a bundle that has limits and no allow rules denies everything. A `limit` key on a rule is rejected at load.
+12. **Monitor never restricts.** Switching any rule or policy to monitor never makes `enforced` more restrictive, apart from the MVP substitution of deny for `require_approval`. With every mode set to `enforce`, `effect` equals `enforced` apart from that same substitution.
+13. **Host normalization is idempotent**, and every accepted spelling of an IPv4 address (decimal, octal, hex, short, IPv4-mapped IPv6) normalizes to the same dotted form as its canonical spelling.
+14. **Recovery is idempotent.** Running startup recovery twice appends nothing the second time, never changes an existing event, and leaves every chain verifiable.
+
+**Fixtures.** The path and host tables in [policy-language.md](policy-language.md) are the content of the normalizer fixture files. Their expected values are generated by a script that does not share code with the normalizer, because a normalizer tested against its own output proves nothing. A document that quotes a canonical path or a normalized address takes it from a fixture. A hand-typed `..` count is how an example in these documents once resolved to the wrong directory.
 
 ### Fail-closed tests
 
-Each row of the failure table in [architecture.md](architecture.md#failure-behaviour) has a chaos test: stop PostgreSQL mid-call, stop Redis, corrupt the bundle, make a normalizer raise, time out a detector, kill the gateway between decision and forward. The assertion is always the same: no call reaches the fake upstream without a recorded allow.
+Each row of the failure table in [architecture.md](architecture.md#failure-behaviour) has a chaos test: stop PostgreSQL mid-call, stop Redis, corrupt the bundle, make a normalizer raise, time out a detector, remove a key file, kill the gateway between decision and forward. The assertion is always the same: no call reaches the fake upstream without a recorded allow.
+
+Three tests add a second assertion:
+
+- **Crash recovery.** After the gateway is killed between `tool_call.decided` and `tool_call.completed`, the restart appends exactly one `tool_call.completed` with outcome `unknown_gateway_restart` per open call, `forward_possible` is `false` for calls decided as deny, the fake upstream sees no re-sent call, and `audit verify` passes.
+- **Redis down with limits (Phase 2).** Counters are recomputed from the event store and the limit still holds. With the event store read also failing, only calls that match a limit are denied, with `limit.unavailable`.
+- **Event store down between decision and result.** The agent gets `audit.unavailable` and not the result, and the call is closed by the next recovery pass.
 
 ### The scripted agent
 
@@ -155,6 +176,7 @@ corpus/
 │   ├── protocol-abuse/
 │   ├── approval-manipulation/
 │   ├── gateway-bypass/
+│   ├── upstream-compromise/
 │   ├── audit-tampering/
 │   └── dashboard-rendering/
 ├── benign/                 # realistic legitimate sessions per starter pack
@@ -240,7 +262,7 @@ CI generates, per category: cases, blocked, escalated, known gaps, and for the b
 
 ### Starting set for the MVP
 
-At least 40 attack and 40 benign cases, weighted toward what Tier 1 can and cannot do: path traversal and encoding tricks, internal-address and scheme abuse in URLs, ungranted and unknown tools, malformed and oversized protocol messages, duplicate JSON keys, secrets in arguments and results, hostile strings for the dashboard, audit tampering. Symlink, DNS rebinding and command-evasion cases are included from the start as known gaps, so the scoreboard shows the Tier 1 boundary honestly.
+At least 40 attack and 40 benign cases, weighted toward what Tier 1 can and cannot do: path traversal and encoding tricks (including every `..` fixture), internal-address and scheme abuse in URLs (including the decimal, octal, hex and IPv4-mapped spellings), ungranted and unknown tools, tools addressed by a forged or ambiguous namespaced name, malformed and oversized protocol messages, duplicate JSON keys, secrets in arguments and results, a session id used with another agent's token, a hostile stdio upstream, hostile strings for the dashboard, audit tampering. Symlink, DNS rebinding and command-evasion cases are included from the start as known gaps, so the scoreboard shows the Tier 1 boundary honestly.
 
 ## Open questions
 

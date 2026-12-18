@@ -47,10 +47,10 @@ A differential test runs each corpus command in an instrumented container, recor
 
 ### Open questions
 
-- PowerShell and `cmd.exe` have different grammars. Support them, or declare Windows shells opaque?
+- **Decided: Windows shells are opaque.** PowerShell and `cmd.exe` have different grammars, the project has no differential test against them, and a parser that is wrong in a security-relevant way is worse than none. In v1 both are always `analyzable: false`, so they can be escalated or denied and never allowlisted. A profile that does not declare its shell gets the same treatment. Revisit only with a real parser and a differential suite per shell.
 - How many program models can the project maintain? Proposal: at most 30, with tests, and everything else by exact flags.
-- Two-step attacks: write `build.sh`, then run an allowed `bash build.sh`. Interpreters cannot be safely allowlisted with file arguments. Is "interpreters always need approval or a sandbox" acceptable to users?
-- Commands such as `npm test` and `make` execute project-defined code. They are equivalent to arbitrary execution inside the workspace. Is approval the only honest answer before Phase 3?
+- **Decided: interpreters are never allowlisted, and need approval or a sandbox.** This answers the two-step attack (write `build.sh`, then run an allowed `bash build.sh`). `python`, `node`, `ruby`, `perl`, `php`, `bash` and `sh` cannot be made safe by flag lists, because the code they run comes from a file the agent wrote earlier. A rule may `require_approval` for them. From Phase 3 they can be allowed inside the shell executor's sandbox. Until command analysis exists (Phase 2), an interpreter is reachable only through a granted opaque shell tool, which the linter warns about (see the gateway bypass questions). The cost is real: every interpreter run in an unsandboxed deployment is an approval prompt. Whether users accept that is for the usability work to measure.
+- **Follows from the decision above:** commands such as `npm test` and `make` execute project-defined code and are treated as the same class, a project-code runner. Approval is the answer before Phase 3, as `sh.tests` in [policy-language.md](policy-language.md#shell-commands) does.
 
 ---
 
@@ -69,7 +69,7 @@ A differential test runs each corpus command in an instrumented container, recor
 1. **State the Tier 1 limit.** Lexical path policy at the gateway stops honest mistakes and naive attacks. It is not a sandbox, and the documentation says so.
 2. **Filesystem executor (Phase 3).** An MCP server AgentShield runs. It opens paths with kernel-enforced confinement beneath the workspace root (`openat2` with `RESOLVE_BENEATH` on Linux) so symlinks and `..` cannot leave, and the check and the open are one operation.
 3. **Shell executor.** A container per session: non-root user, user namespace, read-only root filesystem, all capabilities dropped, default seccomp profile, no Docker socket, only the workspace mounted, no network or network only through the egress proxy, CPU, memory and process limits.
-4. **Upstream wrapper.** `agentshield` can run any third-party stdio MCP server inside such a container. This gives most servers a real boundary without rewriting them and can ship before the executors.
+4. **Upstream wrapper.** `agentshield` can run any third-party stdio MCP server inside such a container. This gives most servers a real boundary without rewriting them and can ship before the executors. The MVP already keeps stdio upstreams out of the gateway's trust domain (a separate service or OS user and a scrubbed environment). The wrapper adds the hardening: dropped capabilities, seccomp, a read-only root, restricted mounts and network.
 5. **Protected paths.** Starter policies deny writes to hooks, CI configuration, agent configuration and policy directories even inside the workspace.
 6. **Egress proxy.** Network rules are enforced on the real connection: resolved address, every redirect hop, TLS server name.
 
@@ -129,7 +129,7 @@ A differential test runs each corpus command in an instrumented container, recor
 
 1. **Detection is a signal, never a gate that opens anything.** A clean result grants nothing. A finding can raise risk, taint the session, or trigger approval. A tested invariant: deleting all detectors never turns a deny into an allow.
 2. **Deterministic taint is the main defence.** Tool profiles mark results as untrusted (web fetches, email, issue trackers, shared documents). Once a session has ingested untrusted content, policies can require approval for tools labelled `exfil_capable` or for access to sensitive data. This expresses the well-known dangerous combination of private data, untrusted content and an outbound channel, without needing to recognise the attack text.
-3. **Tool definitions are an injection vector too.** Manifests are pinned by digest. A changed description blocks the tool and shows a diff (Phase 2).
+3. **Tool definitions are an injection vector too.** In the MVP the gateway records each upstream's manifest (`manifest.observed`, with a diff) and denies calls to tools missing from it. A changed description is recorded and not blocked. From Phase 2 manifests are pinned by digest, and a changed description blocks the tool and shows a diff (`manifest.changed`).
 4. **Results are never instructions to the gateway.** No gateway behaviour is driven by parsing free text in tool output.
 5. **Start with cheap heuristics, measure, then decide on models.** Any classifier runs locally by default. Sending tool payloads to a third-party service is opt-in.
 6. **Publish the numbers.** Precision and recall per release, on the corpus and a held-out set, including the benign set.
@@ -168,7 +168,7 @@ The brief says the gateway must not be bypassable. No proxy can promise that alo
 
 ### Approach
 
-1. **Credential brokering.** Upstream credentials exist only in the gateway. The agent holds one token, valid only at the gateway.
+1. **Credential brokering.** Upstream credentials exist only in the gateway or, for a stdio server that needs one in its own environment, in that one upstream. They are never in the agent zone. The agent holds one token, valid only at the gateway. In the other direction, upstreams never receive the gateway's secrets (environment, database credentials, HMAC and signing keys), see [architecture.md](architecture.md#upstream-isolation).
 2. **Network isolation as the reference deployment.** The agent container can reach the gateway's data-plane port and nothing else. Upstreams accept connections only from the gateway.
 3. **Separate planes.** The control plane is a different process and listener, with different authentication, unreachable from the agent network. Agent tokens are rejected there by construction, not by a permission check.
 4. **`agentshield doctor`.** Run from inside the agent's environment, it attempts each bypass class that can be probed (open a socket to upstreams, to the control plane, to the internet; read known credential locations; list native tools if the runtime exposes them) and reports what succeeded.
@@ -188,7 +188,7 @@ The brief says the gateway must not be bypassable. No proxy can promise that alo
 ### Open questions
 
 - Can `doctor` meaningfully inspect closed agent runtimes, or only test the network and filesystem around them?
-- Capability laundering through an allowed opaque tool is a policy mistake we can only warn about. Should the linter refuse bundles that grant code-execution tools without approval or sandboxing, or only warn?
+- **Decided: the linter warns in the MVP and errors under `--strict`.** Capability laundering through an allowed opaque tool is a policy mistake that tooling can flag but not prove. A hard refusal would block a first bundle from loading at all. The warning fires for a grant of a tool whose profile carries the `code_exec` label when no `require_approval` rule covers it, and, once command analysis exists, for an allow rule on an interpreter or project-code runner. `--strict` turns every warning into an error, and production bundles are expected to run with it in CI. An opaque tool nobody labelled `code_exec` is invisible to the check, so the label belongs to the profile review.
 - Multi-agent systems: when agent A asks agent B to act, whose policy applies? No identity delegation model exists yet.
 - Should agent tokens be bound to a network identity or client certificate to make theft less useful?
 - How does approval avoid becoming a rubber stamp? Rate of approvals per approver and time-to-approve could be shown, and neither prevents fatigue.
